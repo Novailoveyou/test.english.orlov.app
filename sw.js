@@ -1,20 +1,59 @@
 /* nsp service worker */
-const CACHE = "nsp-static-v9";
+const CACHE = "nsp-static-v13";
+const PRECACHE_CONCURRENCY = 4;
+
+async function mapPool(items, limit, fn) {
+  const list = Array.isArray(items) ? items : [];
+  let i = 0;
+  const workers = Array.from({ length: Math.min(limit, Math.max(list.length, 1)) }, async () => {
+    while (i < list.length) {
+      const idx = i++;
+      try { await fn(list[idx], idx); } catch (_) {}
+    }
+  });
+  await Promise.all(workers);
+}
+
+async function cacheUrls(urls, opts) {
+  const cache = await caches.open(CACHE);
+  const mode = (opts && opts.reload) ? "reload" : "default";
+  const force = !!(opts && opts.reload);
+  await mapPool(urls, PRECACHE_CONCURRENCY, async (url) => {
+    if (!url || typeof url !== "string") return;
+    try {
+      // Never pull third-party analytics through the SW
+      if (/googletagmanager|google-analytics|doubleclick|ads-twitter|facebook\.net|facebook\.com\/tr|aif\.notion\.so/i.test(url)) {
+        return;
+      }
+      // Skip already-cached URLs unless install explicitly reloads
+      if (!force) {
+        const hit = await cache.match(url, { ignoreSearch: true });
+        if (hit) return;
+      }
+      const r = await fetch(url, { cache: mode });
+      if (r && r.ok) await cache.put(url, r);
+    } catch (_) {}
+  });
+}
+
+function isShellRequest(req, url) {
+  if (req.mode === "navigate") return true;
+  const p = url.pathname;
+  return (
+    /\/sw\.js$/i.test(p) ||
+    /nsp-runtime\.js$/i.test(p) ||
+    /nsp-precache\.json$/i.test(p) ||
+    /manifest\.webmanifest$/i.test(p) ||
+    /\.html$/i.test(p)
+  );
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil((async () => {
     try {
       const res = await fetch("./assets/nsp-precache.json", { cache: "no-cache" });
       const list = await res.json();
-      const cache = await caches.open(CACHE);
-      await Promise.all(
-        list.map(async (url) => {
-          try {
-            const r = await fetch(url, { cache: "reload" });
-            if (r.ok) await cache.put(url, r);
-          } catch (_) {}
-        }),
-      );
+      await cacheUrls(list, { reload: true });
     } catch (_) {}
     await self.skipWaiting();
   })());
@@ -58,6 +97,29 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // HTML + runtime + SW + manifest: network-first so deploys are not stuck in cache
+  if (isShellRequest(req, url)) {
+    event.respondWith((async () => {
+      const cache = await caches.open(CACHE);
+      try {
+        const fresh = await fetch(req, { cache: "no-cache" });
+        if (fresh && fresh.ok) {
+          cache.put(req, fresh.clone()).catch(() => {});
+        }
+        return fresh;
+      } catch (err) {
+        const cached = await cache.match(req, { ignoreSearch: true });
+        if (cached) return cached;
+        if (req.mode === "navigate") {
+          const index = await cache.match("./index.html");
+          if (index) return index;
+        }
+        throw err;
+      }
+    })());
+    return;
+  }
+
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
     const cached = await cache.match(req, { ignoreSearch: true });
@@ -79,7 +141,6 @@ self.addEventListener("fetch", (event) => {
       }
       return fresh;
     } catch (err) {
-      // Offline fallback to index for navigations
       if (req.mode === "navigate") {
         const index = await cache.match("./index.html");
         if (index) return index;
@@ -92,16 +153,6 @@ self.addEventListener("fetch", (event) => {
 self.addEventListener("message", (event) => {
   if (event.data && event.data.type === "NSP_CACHE_URLS") {
     const urls = event.data.urls || [];
-    event.waitUntil((async () => {
-      const cache = await caches.open(CACHE);
-      await Promise.all(
-        urls.map(async (url) => {
-          try {
-            const r = await fetch(url, { cache: "reload" });
-            if (r.ok) await cache.put(url, r);
-          } catch (_) {}
-        }),
-      );
-    })());
+    event.waitUntil(cacheUrls(urls, { reload: false }));
   }
 });
